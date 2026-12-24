@@ -204,7 +204,9 @@ new_env() {
         secret=$(openssl rand -hex 32)
         printf '%s=%s\n' "$name" "$secret" >> "$stage/new/runtime.env"
     done
-    install -d -m 700 -o 1000 -g 1000 "$stage/new/data"
+    mkdir -m 700 "$stage/new/data"
+    chown 1000:1000 "$stage/new/data"
+    [[ $(stat -c '%u:%g:%a' "$stage/new/data") == 1000:1000:700 ]] || fail 'Проверьте владельца и права каталога данных OmniRoute.'
 }
 
 manifest() {
