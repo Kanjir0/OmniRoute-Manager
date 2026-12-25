@@ -9,6 +9,9 @@ root=/opt/omniroute
 legacy=/opt/9router
 config=/etc/caddy/Caddyfile
 sysfile=/etc/sysctl.d/99-omniroute.conf
+fq_unit=/etc/systemd/system/omniroute-fq.service
+swap_unit=/etc/systemd/system/omniswap.swap
+swap_sys=/etc/sysctl.d/99-omniroute-swap.conf
 repo=cheaperinference/omniroute
 base=http://localhost:32128
 stage='' tmp='' switched=0 proxy_changed=0 stopped=0
@@ -179,6 +182,25 @@ firewall() {
     ufw status verbose
 }
 
+wan_device() {
+    ip -o route show default | awk '{for (field=1; field<NF; field++) if ($field=="dev") {print $(field+1); exit}}'
+}
+
+root_queue() {
+    tc qdisc show dev "$1" | awk '$4=="root" {print $2; exit}'
+}
+
+owned_file() {
+    [[ ! -L $1 ]] && { [[ ! -e $1 ]] || grep -qx '# OmniRoute Manager' "$1"; }
+}
+
+fq_ready() {
+    local device
+    device=$(wan_device) || return 1
+    [[ -n $device && $(root_queue "$device") == fq && $(sysctl -n net.ipv4.tcp_congestion_control) == bbr &&
+        $(sysctl -n net.core.default_qdisc) == fq ]] && systemctl is-enabled --quiet omniroute-fq.service
+}
+
 tune() {
     modprobe tcp_bbr 2>/dev/null || true
     modprobe sch_fq 2>/dev/null || true
@@ -186,11 +208,92 @@ tune() {
         echo 'BBR недоступен. Настройки ядра оставлены без изменений.'
         return
     fi
-    [[ ! -e $sysfile ]] || grep -qx '# OmniRoute Manager' "$sysfile" || fail "Чужой файл $sysfile"
+    local device queue
+    device=$(wan_device)
+    if [[ ! $device =~ ^[a-zA-Z0-9_.-]+$ || ! -d /sys/class/net/$device ]]; then
+        echo 'Не определён основной интерфейс. Настройки не изменены.'
+        return
+    fi
+    queue=$(root_queue "$device")
+    case $queue in
+        fq|fq_codel|pfifo_fast) ;;
+        *) echo "На $device очередь $queue — не заменяю нестандартную конфигурацию."; return ;;
+    esac
+    if ! owned_file "$sysfile" || ! owned_file "$fq_unit"; then fail 'Найдены чужие настройки FQ.'; fi
+    cat > "$tmp/omniroute-fq.service" <<EOF
+# OmniRoute Manager
+[Unit]
+Description=OmniRoute FQ on $device
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/sys/class/net/$device
+[Service]
+Type=oneshot
+ExecStart=$(command -v tc) qdisc replace dev $device root fq
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemd-analyze verify "$tmp/omniroute-fq.service"
     printf '%s\n' '# OmniRoute Manager' 'net.core.default_qdisc = fq' 'net.ipv4.tcp_congestion_control = bbr' > "$tmp/sysctl"
     sysctl -p "$tmp/sysctl"
     install -m 644 "$tmp/sysctl" "$sysfile"
+    install -m 644 "$tmp/omniroute-fq.service" "$fq_unit"
+    systemctl daemon-reload
+    systemctl enable omniroute-fq.service
+    if [[ $queue != fq ]] || ! systemctl is-active --quiet omniroute-fq.service; then
+        systemctl restart omniroute-fq.service
+    fi
+    fq_ready || fail "Не подтверждён FQ на $device."
+    tc qdisc show dev "$device"
     sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+}
+
+swap_ready() {
+    [[ -f /omniswap && ! -L /omniswap && $(stat -c '%u:%a:%s' /omniswap) == 0:600:2147483648 &&
+        $(sysctl -n vm.swappiness) == 10 ]] && grep -q '^/omniswap ' /proc/swaps &&
+        systemctl is-enabled --quiet omniswap.swap
+}
+
+setup_swap() {
+    if swap_ready; then echo 'Swap уже настроен.'; return 0; fi
+    if [[ -n $(swapon --noheadings --show=NAME) ]] || grep -Eq '^[^#[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+swap[[:space:]]' /etc/fstab; then
+        echo 'Найден существующий swap. Оставляю его без изменений.'
+        return 0
+    fi
+    if [[ ! $(findmnt -no FSTYPE -T /) =~ ^(ext4|xfs)$ ]] || (( $(df -Pk / | awk 'END{print $4}') < 4194304 )); then
+        echo 'Для swap нужна ext4 или XFS и не менее 4 ГиБ свободного места.'
+        return 0
+    fi
+    if [[ -e /omniswap || -L /omniswap ]] || ! owned_file "$swap_unit" || ! owned_file "$swap_sys"; then fail 'Пути для swap заняты.'; fi
+    cat > "$tmp/omniswap.swap" <<'EOF'
+# OmniRoute Manager
+[Unit]
+Description=OmniRoute 2 GiB swap
+[Swap]
+What=/omniswap
+[Install]
+WantedBy=swap.target
+EOF
+    systemd-analyze verify "$tmp/omniswap.swap"
+    printf '%s\n' '# OmniRoute Manager' 'vm.swappiness = 10' > "$tmp/swappiness"
+    if ! dd if=/dev/zero of=/omniswap bs=1M count=2048 conv=excl status=none; then
+        fail 'Не удалось создать /omniswap. Проверьте свободное место.'
+    fi
+    chmod 600 /omniswap
+    if ! mkswap /omniswap || ! install -m 644 "$tmp/omniswap.swap" "$swap_unit" ||
+        ! systemctl daemon-reload || ! systemctl enable --now omniswap.swap; then
+        if ! grep -q '^/omniswap ' /proc/swaps; then
+            systemctl disable omniswap.swap || true
+            rm -f /omniswap "$swap_unit"
+            systemctl daemon-reload
+        fi
+        fail 'Ошибка включения swap.'
+    fi
+    install -m 644 "$tmp/swappiness" "$swap_sys"
+    sysctl -p "$swap_sys"
+    swap_ready || fail 'Swap не прошёл проверку.'
+    swapon --show
 }
 
 random_password() {
@@ -322,8 +425,25 @@ managed() {
     [[ $(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' omniroute) == "$root" ]] || fail 'Неизвестный контейнер OmniRoute.'
 }
 
+stream_proxy() {
+    cat <<'EOF'
+    @public path /v1 /v1/* /v1beta /v1beta/*
+    handle @public {
+        reverse_proxy 127.0.0.1:32128 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                keepalive 60s
+            }
+        }
+    }
+EOF
+}
+
 make_proxy() {
     local file=$tmp/Caddyfile
+    [[ $email =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+$ ]] || fail 'Проверьте email в manager.info.'
     cat > "$file" <<EOF
 # OmniRoute Manager
 {
@@ -334,23 +454,95 @@ $panel {
 EOF
     if [[ $api != "$panel" ]]; then
         printf '%s\n' '    @public path /v1 /v1/* /v1beta /v1beta/*' '    respond @public 404' >> "$file"
+        echo '    reverse_proxy 127.0.0.1:32128' >> "$file"
+    else
+        stream_proxy >> "$file"
+        printf '%s\n' '    handle {' '        reverse_proxy 127.0.0.1:32128' '    }' >> "$file"
     fi
-    echo '    reverse_proxy 127.0.0.1:32128' >> "$file"
     echo '}' >> "$file"
     if [[ $api != "$panel" ]]; then
-        cat >> "$file" <<EOF
-$api {
-    @public path /v1 /v1/* /v1beta /v1beta/*
-    handle @public {
-        reverse_proxy 127.0.0.1:32128
-    }
+        {
+            echo "$api {"
+            stream_proxy
+            cat <<EOF
     handle {
         respond 404
     }
 }
 EOF
+        } >> "$file"
     fi
+    caddy fmt --overwrite "$file"
     caddy validate --config "$file" --adapter caddyfile
+}
+
+stream_ready() {
+    grep -Eq '^[[:space:]]*flush_interval -1$' "$config" &&
+        curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:2019/config/apps/http/servers/ |
+        jq -e 'any(.. | objects; .handler=="reverse_proxy" and .flush_interval == -1 and any(.upstreams[]?; .dial=="127.0.0.1:32128"))' >/dev/null
+}
+
+apply_stream() {
+    managed
+    make_proxy
+    if cmp -s "$tmp/Caddyfile" "$config" && stream_ready; then echo 'Caddy уже настроен.'; return 0; fi
+    confirm 'Заменить конфигурацию сайта менеджера и перечитать Caddy без перезапуска Docker?'
+    publish
+    stream_ready || fail 'Активная конфигурация Caddy не подтверждена.'
+    verify
+    proxy_changed=0
+    echo 'Caddy: flush_interval -1 активен для API.'
+}
+
+native_images() {
+    timeout 10 docker exec -i --user 1000:1000 omniroute node --input-type=commonjs - "$1" <<'NODE'
+const fs = require('node:fs');
+const Database = require('better-sqlite3');
+const enable = process.argv[2] === 'enable';
+const route = '/app/.build/next/server/app/api/v1/images/generations/route.js';
+if (enable && (!fs.existsSync(route) || !fs.readFileSync(route,'utf8').includes('codexNativeImages'))) {
+    process.exit(2);
+}
+const database = new Database('/app/data/storage.sqlite', {fileMustExist:true, readonly:!enable, timeout:3000});
+const value = database.prepare("SELECT value FROM key_value WHERE namespace='settings' AND key='codexNativeImages'");
+if (enable && value.get()?.value !== 'true') {
+    database.prepare("INSERT INTO key_value(namespace,key,value) VALUES ('settings','codexNativeImages','true') ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value").run();
+}
+const active = value.get()?.value === 'true';
+database.close();
+process.exitCode = active ? 0 : 1;
+NODE
+}
+
+enable_images() {
+    if native_images enable && native_images status; then
+        echo 'Codex Native Images: включено. Доступ конкретной модели зависит от подписки.'
+    else
+        echo 'Настройка изображений не подтверждена. Проверьте совместимость сборки.' >&2
+        return 1
+    fi
+}
+
+diagnostics() {
+    managed
+    local device
+    device=$(wan_device)
+    uptime
+    free -h
+    swapon --show
+    sysctl vm.swappiness net.ipv4.tcp_congestion_control net.core.default_qdisc
+    if [[ -n $device ]]; then tc qdisc show dev "$device"; fi
+    docker stats --no-stream --format '{{.Name}} CPU {{.CPUPerc}} RAM {{.MemUsage}}' omniroute
+    docker inspect -f 'OOM={{.State.OOMKilled}} restarts={{.RestartCount}}' omniroute
+    docker logs --since 6h --tail 5000 omniroute 2>&1 | awk '
+        /ECONNRESET/{resets++}
+        /event-loop lag [0-9]+ms/{count++; sub(/.*event-loop lag /,""); if ($1+0>peak) peak=$1+0}
+        END{printf "6h / 5000 lines: ECONNRESET=%d event-loop lag=%d max=%d ms\n",resets,count,peak}'
+    curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:32128/healthz || echo 'Проверка healthz не прошла.'
+    echo
+    curl --noproxy '*' -sS --max-time 8 -o /dev/null -w 'Docker: HTTP %{http_code}, TTFB %{time_starttransfer}s\n' http://127.0.0.1:32128/v1/models || echo 'Docker не ответил.'
+    https "$api" /v1/models --max-time 8 -o /dev/null -w 'Caddy: HTTP %{http_code}, TTFB %{time_starttransfer}s\n' || echo 'Caddy не ответил.'
+    echo 'Проверка с VDS без ключа: 401/403 ожидаемы. Это не время генерации модели.'
 }
 
 publish() {
@@ -499,7 +691,7 @@ deploy() {
                 confirm 'Заменить 9Router и удалить его данные?'
             fi
             domains
-            echo 'Только выделенный VPS: менеджер заменит весь /etc/caddy/Caddyfile и настроит UFW и BBR.'
+            echo 'Только выделенный VPS: заменю Caddyfile, настрою UFW, BBR/FQ, Codex Native Images и при отсутствии swap создам 2 ГиБ.'
             if [[ -f $config ]]; then
                 echo 'Обнаружен существующий Caddyfile. Убедитесь, что на сервере нет других сайтов.'
             fi
@@ -535,7 +727,6 @@ deploy() {
     fi
     if [[ $mode != endpoint ]]; then
         make_proxy
-        caddy fmt --overwrite "$tmp/Caddyfile"
         docker pull "$repo:$version"
     else
         [[ $(docker inspect -f '{{.Image}}' omniroute) == "$(docker image inspect -f '{{.Id}}' "$repo:$version")" ]] || fail 'Локальный образ отличается от запущенной версии.'
@@ -556,6 +747,7 @@ deploy() {
     if (( ! existing )); then
         firewall
         tune
+        setup_swap
     fi
     if (( existing )); then
         stopped=1
@@ -571,7 +763,10 @@ deploy() {
     switched=1
     compose "$root" up -d --force-recreate
     wait_app
-    if (( ! existing )) || [[ $mode == reinstall ]]; then bootstrap; fi
+    if (( ! existing )) || [[ $mode == reinstall ]]; then
+        bootstrap
+        enable_images || echo 'Для повторной настройки используйте пункт 15.'
+    fi
     if [[ $mode != endpoint ]]; then publish; fi
     verify
     verify_endpoint
@@ -590,7 +785,7 @@ deploy() {
 uninstall() {
     managed
     check_tree "$root"
-    echo 'Удалить OmniRoute, базу, ключи, конфигурацию сайта и менеджер? Docker, Caddy, UFW и правила SSH останутся.'
+    echo 'Удалить OmniRoute, базу, ключи, конфигурацию сайта и менеджер? Docker, Caddy, UFW и системный swap останутся.'
     confirm 'Удалить OmniRoute и все его данные?'
     printf ':80 {\n    respond 404\n}\n' > "$tmp/Caddyfile"
     publish
@@ -598,6 +793,11 @@ uninstall() {
     proxy_changed=0
     rm -rf --one-file-system -- /opt/omniroute
     rm -f /usr/local/sbin/omniroute-manager
+    if [[ -f $fq_unit ]] && owned_file "$fq_unit"; then
+        systemctl disable --now omniroute-fq.service
+        rm -- "$fq_unit"
+        systemctl daemon-reload
+    fi
     if [[ -f $sysfile ]] && grep -qx '# OmniRoute Manager' "$sysfile"; then rm -- "$sysfile"; fi
     docker image rm "$repo:$version" || echo 'Образ используется либо уже удалён.'
     echo 'OmniRoute удалён. Сетевые параметры ядра сохранятся до перезагрузки.'
@@ -624,9 +824,10 @@ firewall_ready() {
 menu_status() {
     local -a info=()
     local panel api installed latest_tag running names status keys models
-    if [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr && $(sysctl -n net.core.default_qdisc) == fq ]]; then
+    if fq_ready; then
         marks[8]=$tick
     fi
+    if swap_ready; then marks[14]=$tick; fi
     if command -v ufw >/dev/null && firewall_ready; then marks[9]=$tick; fi
     [[ -f $root/manager.info && -f $root/compose.yaml && -f $root/runtime.env && -d $root/data ]] || return 0
     mapfile -t info < "$root/manager.info" || return 0
@@ -638,6 +839,8 @@ menu_status() {
     fi
     if running=$(timeout 2 docker inspect -f '{{.State.Running}} {{.Config.Image}}' omniroute) && [[ $running == "true $repo:$installed" ]]; then
         marks[1]=$tick
+        if stream_ready; then marks[13]=$tick; fi
+        if native_images status; then marks[15]=$tick; fi
     fi
     if latest_tag=$(release_version --max-time 3) && [[ $latest_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         if [[ $installed == "$latest_tag" ]]; then
@@ -682,6 +885,10 @@ show_menu() {
  10  Показать последние 100 строк лога
  11  Удалить OmniRoute
  12  Исправить адрес API в разделе «Эндпоинт»
+ 13  Оптимизировать потоковую передачу Caddy
+ 14  Настроить Swap 2 ГиБ
+ 15  Включить Codex Native Images
+ 16  Диагностика сети и производительности
   0  Выход
 MENU
 }
@@ -696,11 +903,15 @@ run_action() {
         5) rotate ;;
         6) deploy domain ;;
         7) managed; compose "$root" ps; report; verify ;;
-        8) tune ;;
+        8) confirm 'Применить BBR и FQ на основном интерфейсе?'; tune ;;
         9) managed; firewall ;;
         10) managed; docker logs --tail 100 omniroute ;;
         11) uninstall ;;
         12) deploy endpoint ;;
+        13) apply_stream ;;
+        14) confirm 'Создать постоянный swap 2 ГиБ и установить swappiness 10?'; setup_swap ;;
+        15) managed; confirm 'Включить Codex для поддерживаемых моделей изображений без префикса?'; enable_images ;;
+        16) diagnostics ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 }
