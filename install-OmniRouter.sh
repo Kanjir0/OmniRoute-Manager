@@ -16,8 +16,15 @@ stage='' tmp='' switched=0 proxy_changed=0 stopped=0
 fail() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 confirm() {
     local answer
-    read -r -p "Введите $1 для подтверждения: " answer
-    [[ $answer == "$1" ]] || fail 'Операция отменена.'
+    while read -r -p "$1 [y/N]: " answer; do
+        case ${answer,,} in
+            y|yes) return 0 ;;
+            n|no|'') break ;;
+            *) echo 'Введите y (да) или n (нет).' ;;
+        esac
+    done
+    echo 'Операция отменена.'
+    exit 0
 }
 
 compose() {
@@ -160,7 +167,7 @@ firewall() {
     ss -H -lntp "sport = :$sshport" | grep -E 'sshd|systemd' >/dev/null || fail 'Не найден слушающий SSH или ssh.socket.'
     grep -Eq '^IPV6=yes' /etc/default/ufw || fail 'Включите поддержку IPv6 в UFW.'
     echo "Будут заменены все правила UFW. Останутся TCP $sshport,80,443 и UDP 443. Не закрывайте SSH до проверки второго входа."
-    confirm FIREWALL
+    confirm 'Заменить правила UFW?'
     ufw --force reset
     ufw allow "$sshport/tcp"
     ufw allow 80/tcp
@@ -489,14 +496,14 @@ deploy() {
             else
                 check_legacy
                 echo 'После проверки OmniRoute будут безвозвратно удалены контейнер 9router, /opt/9router со всеми данными, образ и штатная сеть.'
-                confirm DELETE-9ROUTER
+                confirm 'Заменить 9Router и удалить его данные?'
             fi
             domains
             echo 'Только выделенный VPS: менеджер заменит весь /etc/caddy/Caddyfile и настроит UFW и BBR.'
             if [[ -f $config ]]; then
                 echo 'Обнаружен существующий Caddyfile. Убедитесь, что на сервере нет других сайтов.'
             fi
-            confirm INSTALL
+            confirm 'Начать установку OmniRoute?'
             dependencies
             if docker inspect --type container omniroute >/dev/null 2>&1 || [[ -n $(ss -H -ltn 'sport = :32128') ]]; then fail 'Контейнер или порт 32128 занят.'; fi
             if [[ $mode == install ]] && docker inspect --type container 9router >/dev/null 2>&1; then fail 'Найден 9Router.'; fi
@@ -511,13 +518,13 @@ deploy() {
                 if [[ $panel == "$api" ]]; then echo 'Домен общий, исправление не требуется.'; return 0; fi
                 if endpoint_matches 3; then echo "Уже исправлено: https://$api/v1. Обновите страницу через Ctrl+F5."; return 0; fi
                 echo "Панель: https://$panel | API: https://$api/v1. Контейнер будет кратковременно остановлен."
-                confirm APPLY
+                confirm 'Исправить адрес API?'
             elif [[ $mode == reinstall ]]; then
                 echo 'Чистая переустановка: все данные, пароли, провайдеры и ключи OmniRoute будут удалены после проверки новой версии.'
-                confirm REINSTALL
+                confirm 'Переустановить OmniRoute с удалением данных?'
             elif [[ $mode == domain ]]; then
                 domains
-                confirm CHANGE
+                confirm 'Применить новые домены?'
             fi
             ;;
     esac
@@ -584,7 +591,7 @@ uninstall() {
     managed
     check_tree "$root"
     echo 'Удалить OmniRoute, базу, ключи, конфигурацию сайта и менеджер? Docker, Caddy, UFW и правила SSH останутся.'
-    confirm DELETE-OMNIROUTE
+    confirm 'Удалить OmniRoute и все его данные?'
     printf ':80 {\n    respond 404\n}\n' > "$tmp/Caddyfile"
     publish
     compose "$root" down
@@ -709,7 +716,7 @@ main() {
         ( set -e; run_action "$choice" )
         result=$?
         set -e
-        if (( result == 130 )) || [[ $choice == 11 && $result == 0 ]]; then break; fi
+        if (( result == 130 )) || [[ $choice == 11 && $result == 0 && ! -e $root ]]; then break; fi
     done
 }
 
