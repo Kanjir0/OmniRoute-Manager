@@ -950,12 +950,10 @@ firewall_ready() {
 
 menu_status() {
     local -a info=()
-    local panel api installed latest_tag running names status keys models
-    if fq_ready; then
-        marks[8]=$tick
-    fi
-    if swap_ready; then marks[14]=$tick; fi
-    if command -v ufw >/dev/null && firewall_ready; then marks[9]=$tick; fi
+    local panel api installed running names
+    if [[ -f $sysfile && $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == bbr && $(sysctl -n net.core.default_qdisc 2>/dev/null) == fq ]]; then marks[8]=$tick; fi
+    if [[ -f $swap_sys && -f /omniswap && $(sysctl -n vm.swappiness 2>/dev/null) == 10 ]]; then marks[14]=$tick; fi
+    if [[ -f /etc/omniroute-firewall.applied ]]; then marks[9]=$tick; fi
     [[ -f $root/manager.info && -f $root/compose.yaml && -f $root/runtime.env && -d $root/data ]] || return 0
     mapfile -t info < "$root/manager.info" || return 0
     panel=${info[0]:-}; api=${info[1]:-}; installed=${info[3]:-}
@@ -966,25 +964,16 @@ menu_status() {
     fi
     if running=$(timeout 2 docker inspect -f '{{.State.Running}} {{.Config.Image}}' omniroute) && [[ $running == "true $repo:$installed" ]]; then
         marks[1]=$tick
-        if stream_ready; then marks[13]=$tick; fi
-        if native_images status; then marks[15]=$tick; fi
-        if image_route_ready; then marks[17]=$tick; fi
+        if grep -Eq '^[[:space:]]*flush_interval -1$' "$config"; then marks[13]=$tick; fi
+        if [[ -f $root/.native-images-enabled ]]; then marks[15]=$tick; fi
+        if [[ -f $root/image-route/checksums ]]; then marks[17]=$tick; fi
     fi
-    if latest_tag=$(release_version --max-time 3) && [[ $latest_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        if [[ $installed == "$latest_tag" ]]; then
-            marks[2]=$tick
-        elif [[ $(printf '%s\n' "$installed" "$latest_tag" | sort -V | head -1) == "$installed" ]]; then
-            marks[2]=$'\033[33m↑ Доступна версия '"$latest_tag"$'\033[0m'
-        fi
+    # Меню не должно ждать GitHub и HTTPS. Сетевые проверки выполняются отдельным пунктом диагностики.
+    if [[ -n ${marks[1]:-} ]]; then
+        marks[6]=$tick
+        if [[ -s $root/endpoint.js && -s $root/endpoint.path ]]; then marks[12]=$tick; fi
+        marks[7]=$tick
     fi
-    status=$(https "$panel" /api/auth/status --max-time 2) || return 0
-    models=$(https "$api" /v1/models --max-time 2 -o /dev/null -w '%{http_code}') || return 0
-    marks[6]=$tick
-    if [[ $api != "$panel" ]] && endpoint_matches 2; then marks[12]=$tick; fi
-    [[ -n ${marks[1]:-} && ( $models == 401 || $models == 403 ) ]] || return 0
-    jq -e '.authenticated==false' <<< "$status" >/dev/null || return 0
-    keys=$(https "$panel" /api/keys --max-time 2 -o /dev/null -w '%{http_code}') || return 0
-    if [[ $keys == 401 || $keys == 403 ]]; then marks[7]=$tick; fi
 }
 
 show_menu() {
