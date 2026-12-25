@@ -209,6 +209,67 @@ new_env() {
     [[ $(stat -c '%u:%g:%a' "$stage/new/data") == 1000:1000:700 ]] || fail 'Проверьте владельца и права каталога данных OmniRoute.'
 }
 
+prepare_endpoint() {
+    local mode=$1 bundle=$tmp/endpoint.bundle target
+    [[ $panel != "$api" ]] || return 0
+    if docker run --rm -i --network none --read-only --entrypoint node "$repo:$version" --input-type=commonjs - "https://$api" > "$bundle" <<'NODE'
+const fs = require('node:fs');
+const { Script } = require('node:vm');
+const origin = process.argv[2];
+const matches = [];
+for (const build of ['/app/.build/next', '/app/.next']) {
+    const directory = `${build}/static/chunks/app/(dashboard)/dashboard/endpoint`;
+    if (!fs.existsSync(directory)) continue;
+    for (const name of fs.readdirSync(directory)) {
+        if (!/^page-[a-f0-9]+\.js$/.test(name)) continue;
+        const path = `${directory}/${name}`;
+        const source = fs.readFileSync(path, 'utf8');
+        if (!source.includes('key:"active_public"') || !source.includes('"tierPublic"')) continue;
+        const pattern = /([\w$]+)=(\(0,[\w$]+\.[\w$]+\)\(\)),([\w$]+)=`\$\{\1\}\/v1`,[\w$]+=\(0,[\w$]+\.[\w$]+\)\(\1\)\?\3:null/g;
+        const found = [...source.matchAll(pattern)];
+        if (found.length !== 1) continue;
+        const [expression, baseName, hook] = found[0];
+        if (!source.includes(`children:[${baseName},"/v1"]`) || !source.includes('baseUrl:')) continue;
+        const patched = source.replace(expression, () => expression.replace(hook, `(${hook},${JSON.stringify(origin)})`));
+        new Script(patched);
+        matches.push({path, patched});
+    }
+}
+if (matches.length !== 1) process.exit(2);
+process.stdout.write(matches[0].path + '\n' + matches[0].patched);
+NODE
+    then
+        read -r target < "$bundle"
+        [[ $target =~ ^/app/(\.build/next|\.next)/static/chunks/app/\(dashboard\)/dashboard/endpoint/page-[a-f0-9]+\.js$ ]] || fail 'Неожиданный путь модуля панели.'
+        tail -n +2 "$bundle" > "$stage/new/endpoint.js"
+        chmod 644 "$stage/new/endpoint.js"
+        printf '%s\n' "$target" > "$stage/new/endpoint.path"
+        sed -i "/^      - \.\/data:/a\\      - './endpoint.js:$target:ro'" "$stage/new/compose.yaml"
+        grep -Fxq "      - './endpoint.js:$target:ro'" "$stage/new/compose.yaml" || fail 'Не найдена стандартная секция volumes в Compose.'
+        echo "Для раздела «Эндпоинт» подготовлен адрес https://$api/v1"
+    else
+        [[ $mode != endpoint ]] || fail 'Сборка не распознана. Панель оставлена без изменений.'
+        echo 'Внимание: не удалось подтвердить формат страницы. Оставлена штатная панель. Проверьте адрес API вручную.' >&2
+    fi
+}
+
+endpoint_matches() {
+    local target path
+    [[ -s $root/endpoint.path && -s $root/endpoint.js ]] || return 1
+    read -r target < "$root/endpoint.path" || return 1
+    [[ $target =~ /static/chunks/app/\(dashboard\)/dashboard/endpoint/page-[a-f0-9]+\.js$ ]] || return 1
+    grep -Fq "(),\"https://$api\")" "$root/endpoint.js" || return 1
+    path=${target#*/static/}
+    path=${path/\(dashboard\)/%28dashboard%29}
+    https "$panel" "/_next/static/$path" -f --max-time "$1" | cmp -s - "$root/endpoint.js"
+}
+
+verify_endpoint() {
+    [[ -s $root/endpoint.path ]] || return 0
+    endpoint_matches 10 || fail 'Панель не отдала исправленный модуль.'
+    echo "Модуль проверен по HTTPS. Обновите страницу через Ctrl+F5. API: https://$api/v1"
+}
+
 manifest() {
     printf '%s\n' "$panel" "$api" "$email" "$version" > "$stage/new/manager.info"
     cat > "$stage/new/compose.yaml" <<EOF
@@ -237,6 +298,10 @@ services:
         max-size: "10m"
         max-file: "3"
 EOF
+    if [[ $1 == endpoint ]]; then
+        sed "\|^      - '\./endpoint\.js:|d" "$root/compose.yaml" > "$stage/new/compose.yaml"
+    fi
+    prepare_endpoint "$1"
     compose "$stage/new" config -q
 }
 
@@ -437,12 +502,17 @@ deploy() {
             if [[ $mode == install ]] && docker inspect --type container 9router >/dev/null 2>&1; then fail 'Найден 9Router.'; fi
             if ss -H -lntup '( sport = :80 or sport = :443 )' | grep -v '"caddy"' | grep . >/dev/null; then fail '80 или 443 занят другой службой.'; fi
             ;;
-        update|reinstall|domain)
+        update|reinstall|domain|endpoint)
             managed
             check_tree "$root"
             existing=1
             current=$version
-            if [[ $mode == reinstall ]]; then
+            if [[ $mode == endpoint ]]; then
+                if [[ $panel == "$api" ]]; then echo 'Домен общий, исправление не требуется.'; return 0; fi
+                if endpoint_matches 3; then echo "Уже исправлено: https://$api/v1. Обновите страницу через Ctrl+F5."; return 0; fi
+                echo "Панель: https://$panel | API: https://$api/v1. Контейнер будет кратковременно остановлен."
+                confirm APPLY
+            elif [[ $mode == reinstall ]]; then
                 echo 'Чистая переустановка: все данные, пароли, провайдеры и ключи OmniRoute будут удалены после проверки новой версии.'
                 confirm REINSTALL
             elif [[ $mode == domain ]]; then
@@ -451,18 +521,22 @@ deploy() {
             fi
             ;;
     esac
-    if [[ $mode != domain ]]; then latest; fi
+    if [[ $mode != domain && $mode != endpoint ]]; then latest; fi
     if [[ $mode == update ]]; then
         if [[ $version == "$current" ]]; then echo 'Установлена последняя стабильная версия.'; return 0; fi
         [[ $(printf '%s\n' "$current" "$version" | sort -V | head -1) == "$current" ]] || fail 'Понижение версии запрещено.'
     fi
-    make_proxy
-    caddy fmt --overwrite "$tmp/Caddyfile"
-    docker pull "$repo:$version"
+    if [[ $mode != endpoint ]]; then
+        make_proxy
+        caddy fmt --overwrite "$tmp/Caddyfile"
+        docker pull "$repo:$version"
+    else
+        [[ $(docker inspect -f '{{.Image}}' omniroute) == "$(docker image inspect -f '{{.Id}}' "$repo:$version")" ]] || fail 'Локальный образ отличается от запущенной версии.'
+    fi
     stage=$(mktemp -d /opt/.omniroute.XXXXXXXX)
     mkdir "$stage/new"
     if (( existing )) && [[ -f $root/.replaced-9router ]]; then touch "$stage/new/.replaced-9router"; fi
-    if [[ $mode == update || $mode == domain ]]; then
+    if (( existing )) && [[ $mode != reinstall ]]; then
         needed=$(du -sk "$root" | cut -f1)
         available=$(df -Pk /opt | awk 'END{print $4}')
         (( available > needed+262144 )) || fail 'Недостаточно места для безопасного обновления.'
@@ -471,7 +545,7 @@ deploy() {
     else
         new_env
     fi
-    manifest
+    manifest "$mode"
     if (( ! existing )); then
         firewall
         tune
@@ -479,7 +553,9 @@ deploy() {
     if (( existing )); then
         stopped=1
         compose "$root" stop
-        if [[ $mode != reinstall ]]; then
+        if [[ $mode == endpoint ]]; then
+            find "$root" -mindepth 1 -maxdepth 1 ! -name compose.yaml ! -name endpoint.js ! -name endpoint.path ! -name manager.info -exec cp -a --reflink=auto -t "$stage/new" -- {} +
+        elif [[ $mode != reinstall ]]; then
             cp -a --reflink=auto "$root/data" "$stage/new/data"
         fi
         mv -T "$root" "$stage/previous"
@@ -488,9 +564,10 @@ deploy() {
     switched=1
     compose "$root" up -d --force-recreate
     wait_app
-    if [[ $mode != update && $mode != domain ]]; then bootstrap; fi
-    publish
+    if (( ! existing )) || [[ $mode == reinstall ]]; then bootstrap; fi
+    if [[ $mode != endpoint ]]; then publish; fi
     verify
+    verify_endpoint
     install -m 700 "${BASH_SOURCE[0]}" "$tmp/manager"
     install -m 700 "$tmp/manager" /usr/local/sbin/omniroute-manager
     switched=0 stopped=0 proxy_changed=0
@@ -565,6 +642,7 @@ menu_status() {
     status=$(https "$panel" /api/auth/status --max-time 2) || return 0
     models=$(https "$api" /v1/models --max-time 2 -o /dev/null -w '%{http_code}') || return 0
     marks[6]=$tick
+    if [[ $api != "$panel" ]] && endpoint_matches 2; then marks[12]=$tick; fi
     [[ -n ${marks[1]:-} && ( $models == 401 || $models == 403 ) ]] || return 0
     jq -e '.authenticated==false' <<< "$status" >/dev/null || return 0
     keys=$(https "$panel" /api/keys --max-time 2 -o /dev/null -w '%{http_code}') || return 0
@@ -596,6 +674,7 @@ show_menu() {
   9  Перенастроить UFW
  10  Показать последние 100 строк лога
  11  Удалить OmniRoute
+ 12  Исправить адрес API в разделе «Эндпоинт»
   0  Выход
 MENU
 }
@@ -614,6 +693,7 @@ run_action() {
         9) managed; firewall ;;
         10) managed; docker logs --tail 100 omniroute ;;
         11) uninstall ;;
+        12) deploy endpoint ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 }
