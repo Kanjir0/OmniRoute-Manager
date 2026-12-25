@@ -138,6 +138,15 @@ latest() {
     echo "Стабильный релиз: $version"
 }
 
+select_version() {
+    local requested
+    read -r -p 'Версия OmniRoute (например, 3.8.54): ' requested
+    requested=${requested#v}
+    [[ $requested =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Версия должна иметь формат X.Y.Z.'
+    version=$requested
+    echo "Выбрана версия OmniRoute: $version"
+}
+
 valid_host() {
     [[ ${#1} -le 253 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
 }
@@ -816,7 +825,7 @@ deploy() {
             if [[ $mode == install ]] && docker inspect --type container 9router >/dev/null 2>&1; then fail 'Найден 9Router.'; fi
             if ss -H -lntup '( sport = :80 or sport = :443 )' | grep -v '"caddy"' | grep . >/dev/null; then fail '80 или 443 занят другой службой.'; fi
             ;;
-        update|reinstall|domain|endpoint|images_on|images_off)
+        update|version|reinstall|domain|endpoint|images_on|images_off)
             managed
             check_tree "$root"
             existing=1
@@ -838,13 +847,19 @@ deploy() {
             elif [[ $mode == reinstall ]]; then
                 echo 'Чистая переустановка: все данные, пароли, провайдеры и ключи OmniRoute будут удалены после проверки новой версии.'
                 confirm 'Переустановить OmniRoute с удалением данных?'
+            elif [[ $mode == version ]]; then
+                echo "Текущая версия OmniRoute: $current"
+                select_version
+                [[ $version != "$current" ]] || fail 'Указана уже установленная версия.'
+                echo 'Данные, пароль панели, API-ключи и настройки будут сохранены. При ошибке менеджер восстановит предыдущую версию.'
+                confirm "Установить OmniRoute $version?"
             elif [[ $mode == domain ]]; then
                 domains
                 confirm 'Применить новые домены?'
             fi
             ;;
     esac
-    if [[ $mode != domain && $mode != endpoint && $mode != images_* ]]; then latest; fi
+    if [[ $mode != domain && $mode != endpoint && $mode != version && $mode != images_* ]]; then latest; fi
     if [[ $mode == update ]]; then
         if [[ $version == "$current" ]]; then echo 'Установлена последняя стабильная версия.'; return 0; fi
         [[ $(printf '%s\n' "$current" "$version" | sort -V | head -1) == "$current" ]] || fail 'Понижение версии запрещено.'
@@ -1008,6 +1023,7 @@ show_menu() {
  16  Диагностика сети и производительности
  17  Включить генерацию изображений в Astra (Responses API)
  18  Отключить правило изображений Astra и исправление SSE
+  19  Установить выбранную версию или откатить OmniRoute
   0  Выход
 MENU
 }
@@ -1033,6 +1049,7 @@ run_action() {
         16) diagnostics ;;
         17) deploy images_on ;;
         18) deploy images_off ;;
+        19) deploy version ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 }
