@@ -380,7 +380,112 @@ verify_endpoint() {
     echo "Модуль проверен по HTTPS. Обновите страницу через Ctrl+F5. API: https://$api/v1"
 }
 
+image_rules() {
+    cat <<'JSON'
+{
+  "default": [
+    {
+      "models": [
+        {
+          "name": "gpt-6.3-astra",
+          "protocol": "codex"
+        }
+      ],
+      "when": [
+        {
+          "path": "input",
+          "op": "exists"
+        },
+        {
+          "path": "tool_choice",
+          "op": "neq",
+          "value": "none"
+        }
+      ],
+      "params": {
+        "tools": [
+          {
+            "type": "image_generation",
+            "quality": "high",
+            "output_format": "png"
+          }
+        ]
+      }
+    }
+  ]
+}
+JSON
+}
+
+image_route_ready() {
+    local dir=$root/image-route
+    [[ -s $dir/checksums ]] &&
+        image_rules | cmp -s - "$dir/payloadRules.json" &&
+        timeout 5 docker exec -i omniroute sha256sum -c - < "$dir/checksums" >/dev/null
+}
+
+prepare_image_route() {
+    local dir=$stage/new/image-route target file encoded chunks=/app/.build/next/server/chunks
+    mkdir "$dir"
+    image_rules > "$dir/payloadRules.json"
+    if [[ $version == 3.8.56 ]]; then
+        # The 3.8.56 SSE watcher overlooks image-only results and splits large frames at 64 KiB.
+        docker run --rm -i --network none --read-only --entrypoint node "$repo:$version" --input-type=commonjs - > "$tmp/watchers" <<'NODE'
+const fs = require('node:fs');
+const {createHash} = require('node:crypto');
+const {Script} = require('node:vm');
+const builds = {
+  27528:'e3f5f82d6244634949bee7b655c6479f24e9dcfbf78071369725c2590e34862a',
+  59897:'9369ddfe948375fe6b4b9437d5c274caf6f889e73fb475346e05eee2f7d751ec',
+  8162:'fce69701d5280191a4305485bb7e78300688682b3da68b49202831b89553420e'
+};
+function imageResult(frame) {
+  if (!frame.includes('response.output_item.done')) return false;
+  const line = frame.split('\n', 3).find(s => s.startsWith('data:'));
+  if (!line) return false;
+  const data = line.slice(5);
+  const marker = /"result"\s*:\s*"[A-Za-z0-9+/]{32}/.exec(data);
+  if (!marker) return false;
+  try {
+    const prefix = data.slice(0, marker.index);
+    const event = JSON.parse(prefix + '"result":true}}');
+    return event.type === 'response.output_item.done' && event.item?.type === 'image_generation_call'
+      && event.item.result === true && !['failed','incomplete'].includes(event.item.status);
+  } catch { return false; }
+}
+const sample = {type:'response.output_item.done',item:{type:'image_generation_call',status:'completed',result:'A'.repeat(80000)}};
+const frame = 'event: response.output_item.done\ndata: '+JSON.stringify(sample);
+if (!imageResult(frame.slice(0,65536)) || imageResult(frame.replace('completed','failed')) ||
+    imageResult(frame.replace('image_generation_call','message')) || imageResult('data: {}')) throw Error('SSE test');
+for (const [id,hash] of Object.entries(builds)) {
+  const src = fs.readFileSync('/app/.build/next/server/chunks/'+id+'.js','utf8');
+  const needle = 'return{note(a){if(a){for(d+=a;;)';
+  if (createHash('sha256').update(src).digest('hex') !== hash || src.split(needle).length !== 2)
+    throw Error('Неизвестная сборка OmniRoute. Операция отменена.');
+  const patched = src.replace(needle, () => imageResult.toString()+';const checkFrame=l;l=frame=>{if(!e&&imageResult(frame))e=true;checkFrame(frame)};'+needle);
+  new Script(patched);
+  console.log(id, Buffer.from(patched).toString('base64'));
+}
+NODE
+        while read -r file encoded; do
+            [[ $file =~ ^[0-9]+$ ]] || fail 'Неверный номер модуля.'
+            printf %s "$encoded" | base64 -d > "$dir/$file.js"
+        done < "$tmp/watchers"
+    else
+        echo 'Другая версия OmniRoute. Использую штатный обработчик SSE. Проверьте генерацию после обновления.'
+    fi
+    for file in "$dir"/*.js "$dir/payloadRules.json"; do
+        [[ -f $file ]] || continue
+        chmod 644 "$file"
+        target="$chunks/$(basename "$file")"
+        if [[ $file == *.json ]]; then target=/app/config/payloadRules.json; fi
+        printf '%s  %s\n' "$(sha256sum "$file" | cut -d' ' -f1)" "$target" >> "$dir/checksums"
+        sed -i "/^      - \.\/data:/a\\      - './image-route/$(basename "$file"):$target:ro'" "$stage/new/compose.yaml"
+    done
+}
+
 manifest() {
+    local file
     printf '%s\n' "$panel" "$api" "$email" "$version" > "$stage/new/manager.info"
     cat > "$stage/new/compose.yaml" <<EOF
 services:
@@ -411,7 +516,17 @@ EOF
     if [[ $1 == endpoint ]]; then
         sed "\|^      - '\./endpoint\.js:|d" "$root/compose.yaml" > "$stage/new/compose.yaml"
     fi
-    prepare_endpoint "$1"
+    if [[ $1 == images_on || $1 == images_off ]]; then
+        sed '/^      - .*\.\/image-route\//d' "$root/compose.yaml" > "$stage/new/compose.yaml"
+        for file in endpoint.js endpoint.path; do
+            if [[ -f $root/$file ]]; then cp -p "$root/$file" "$stage/new/"; fi
+        done
+    else
+        prepare_endpoint "$1"
+    fi
+    if [[ $1 == images_on || ( $1 != images_off && $1 != endpoint && -f $root/image-route/checksums ) ]]; then
+        prepare_image_route
+    fi
     compose "$stage/new" config -q
 }
 
@@ -701,12 +816,21 @@ deploy() {
             if [[ $mode == install ]] && docker inspect --type container 9router >/dev/null 2>&1; then fail 'Найден 9Router.'; fi
             if ss -H -lntup '( sport = :80 or sport = :443 )' | grep -v '"caddy"' | grep . >/dev/null; then fail '80 или 443 занят другой службой.'; fi
             ;;
-        update|reinstall|domain|endpoint)
+        update|reinstall|domain|endpoint|images_on|images_off)
             managed
             check_tree "$root"
             existing=1
             current=$version
-            if [[ $mode == endpoint ]]; then
+            if [[ $mode == images_on || $mode == images_off ]]; then
+                if [[ $mode == images_on ]]; then
+                    if image_route_ready; then echo 'Уже включено.'; return 0; fi
+                    docker exec omniroute cat /app/config/payloadRules.json | jq -e 'all(.[]; . == [])' >/dev/null || fail 'Есть свои правила payloadRules. Сначала проверьте их.'
+                    confirm 'Добавить инструмент изображений для Astra и перезапустить контейнер?'
+                else
+                    [[ -f $root/image-route/checksums ]] || fail 'Уже отключено.'
+                    confirm 'Убрать правило Astra и исправление SSE, перезапустить контейнер?'
+                fi
+            elif [[ $mode == endpoint ]]; then
                 if [[ $panel == "$api" ]]; then echo 'Домен общий, исправление не требуется.'; return 0; fi
                 if endpoint_matches 3; then echo "Уже исправлено: https://$api/v1. Обновите страницу через Ctrl+F5."; return 0; fi
                 echo "Панель: https://$panel | API: https://$api/v1. Контейнер будет кратковременно остановлен."
@@ -720,12 +844,12 @@ deploy() {
             fi
             ;;
     esac
-    if [[ $mode != domain && $mode != endpoint ]]; then latest; fi
+    if [[ $mode != domain && $mode != endpoint && $mode != images_* ]]; then latest; fi
     if [[ $mode == update ]]; then
         if [[ $version == "$current" ]]; then echo 'Установлена последняя стабильная версия.'; return 0; fi
         [[ $(printf '%s\n' "$current" "$version" | sort -V | head -1) == "$current" ]] || fail 'Понижение версии запрещено.'
     fi
-    if [[ $mode != endpoint ]]; then
+    if [[ $mode != endpoint && $mode != images_* ]]; then
         make_proxy
         docker pull "$repo:$version"
     else
@@ -767,7 +891,10 @@ deploy() {
         bootstrap
         enable_images || echo 'Для повторной настройки используйте пункт 15.'
     fi
-    if [[ $mode != endpoint ]]; then publish; fi
+    if [[ $mode != endpoint && $mode != images_* ]]; then publish; fi
+    if [[ -f $root/image-route/checksums ]]; then
+        image_route_ready || fail 'Не удалось проверить правила изображений.'
+    fi
     verify
     verify_endpoint
     install -m 700 "${BASH_SOURCE[0]}" "$tmp/manager"
@@ -841,6 +968,7 @@ menu_status() {
         marks[1]=$tick
         if stream_ready; then marks[13]=$tick; fi
         if native_images status; then marks[15]=$tick; fi
+        if image_route_ready; then marks[17]=$tick; fi
     fi
     if latest_tag=$(release_version --max-time 3) && [[ $latest_tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         if [[ $installed == "$latest_tag" ]]; then
@@ -889,6 +1017,8 @@ show_menu() {
  14  Настроить Swap 2 ГиБ
  15  Включить Codex Native Images
  16  Диагностика сети и производительности
+ 17  Включить генерацию изображений в Astra (Responses API)
+ 18  Отключить правило изображений Astra и исправление SSE
   0  Выход
 MENU
 }
@@ -912,6 +1042,8 @@ run_action() {
         14) confirm 'Создать постоянный swap 2 ГиБ и установить swappiness 10?'; setup_swap ;;
         15) managed; confirm 'Включить Codex для поддерживаемых моделей изображений без префикса?'; enable_images ;;
         16) diagnostics ;;
+        17) deploy images_on ;;
+        18) deploy images_off ;;
         *) fail 'Неизвестный пункт меню.' ;;
     esac
 }
